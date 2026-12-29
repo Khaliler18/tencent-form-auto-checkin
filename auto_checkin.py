@@ -27,6 +27,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 from playwright.sync_api import Error as PlaywrightError
@@ -124,22 +125,45 @@ def load_config(path=CONFIG_PATH):
     cfg.setdefault("no_run_before_hour", 12)
     cfg.setdefault("fields", None)
     cfg.setdefault("random_delay_seconds", 0)
+    cfg.setdefault("mask_logs", True)
     if "after_success_action" not in cfg:
         cfg["after_success_action"] = "none"
     return cfg
 
 
+def check_form_url(url):
+    """校验收集表链接：必须是 HTTPS 的腾讯文档 docs.qq.com 表单地址，返回错误描述或 None。"""
+    u = str(url or "").strip()
+    if not u:
+        return "form_url（腾讯文档收集表链接，形如 https://docs.qq.com/form/page/xxxx）"
+    try:
+        p = urlparse(u)
+    except Exception:
+        return "form_url（无法解析链接，应为 https://docs.qq.com/form/page/xxxx）"
+    if p.scheme.lower() != "https":
+        return "form_url（必须使用 https:// 开头的链接）"
+    if (p.hostname or "").lower() != "docs.qq.com":
+        return "form_url（必须是指向 docs.qq.com 的腾讯文档链接）"
+    if not p.path.startswith("/form/"):
+        return "form_url（应为腾讯文档收集表链接，路径形如 /form/page/xxxx）"
+    return None
+
+
 def validate_for_fill(cfg):
     errs = []
-    if not str(cfg.get("form_url", "")).strip().startswith("http"):
-        errs.append("form_url（腾讯文档收集表链接，形如 https://docs.qq.com/form/page/xxxx）")
+    url_err = check_form_url(cfg.get("form_url"))
+    if url_err:
+        errs.append(url_err)
     ov = cfg.get("geolocation_override")
     if ov is not None:
         try:
-            float(ov["latitude"])
-            float(ov["longitude"])
+            lat = float(ov["latitude"])
+            lng = float(ov["longitude"])
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+                raise ValueError("out of range")
         except Exception:
-            errs.append("geolocation_override（需要 latitude 和 longitude 两个数字，或直接设为 null）")
+            errs.append("geolocation_override（latitude/longitude 需为合法经纬度：纬度 -90~90、经度 -180~180；"
+                        "仅限填写你真实所在位置的坐标，不要用于伪造定位）")
     fields = cfg.get("fields")
     if fields is None:
         # 兼容旧版固定四题配置
@@ -260,7 +284,53 @@ def dismiss_history_dropdown(page):
         pass
 
 
-def fill_simple(page, title, value):
+def _mask(value, keep=1):
+    """把日志里的敏感值打码，默认只保留首字符。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if len(s) <= keep:
+        return "*" * len(s)
+    return s[:keep] + "*" * (len(s) - keep)
+
+
+def _mask_location(text):
+    """定位地址只保留到区县级别（如 山东省/青岛市/黄岛区/***），不把详细门牌写进日志。"""
+    t = " ".join(str(text or "").split())
+    if not t:
+        return t
+    t = re.split(r"\s*(?:获取定位|重置)\s*", t)[0].strip()
+    parts = [p for p in re.split(r"[/\s]+", t) if p]
+    if len(parts) >= 4:
+        return "/".join(parts[:3]) + "/***"
+    if len(parts) >= 2:
+        return "/".join(parts[:2]) + "/***"
+    return _mask(t, 1)
+
+
+def masked_summary(cfg):
+    """用于日志的脱敏提交内容摘要。"""
+    fields = cfg.get("fields")
+    if fields:
+        parts = []
+        for item in fields:
+            ftype = str(item.get("type", "text")).lower()
+            if ftype == "location":
+                parts.append("%s=已定位" % item.get("title"))
+            else:
+                parts.append("%s=%s" % (item.get("title"), _mask(item.get("value", ""))))
+        return "，".join(parts)
+    return "姓名=%s，班级=%s，是否在校=%s" % (
+        _mask(cfg.get("name")), _mask(cfg.get("class_name")), cfg.get("in_school"))
+
+
+def _log_value(cfg, raw, mask_fn=None):
+    if bool(cfg.get("mask_logs", True)):
+        return (mask_fn or _mask)(raw)
+    return raw
+
+
+def fill_simple(page, title, value, mask=True):
     block = page.locator("div.question-main", has_text=title).first
     ta = block.locator("textarea").first
     ta.wait_for(state="visible", timeout=10000)
@@ -274,7 +344,7 @@ def fill_simple(page, title, value):
     if actual.strip() != value.strip():
         raise RuntimeError("“%s”填写后校验不一致：期望 %r，实际 %r（可能超出字数限制）" % (title, value, actual))
     dismiss_history_dropdown(page)
-    log("已填写 %s：%s" % (title, value))
+    log("已填写 %s：%s" % (title, _mask(value) if mask else value))
 
 
 def choose_radio(page, title, option):
@@ -318,7 +388,7 @@ def choose_radio(page, title, option):
     log("已选择 %s：%s" % (title, option))
 
 
-def fill_location(page, block, wait_seconds=40):
+def fill_location(page, block, wait_seconds=40, mask=True):
     loc = block.locator(".form-location").first
     if loc.count() == 0:
         raise RuntimeError("未找到“地理位置”题目区域")
@@ -326,7 +396,7 @@ def fill_location(page, block, wait_seconds=40):
     if cur and "定位当前位置" not in cur and "请选择位置" not in cur:
         if "失败" in cur:
             raise RuntimeError("定位区域显示失败信息：%s" % cur[:80])
-        log("地理位置已有内容：%s" % cur[:80])
+        log("地理位置已有内容：%s" % (_mask_location(cur) if mask else cur[:80]))
         return cur
 
     trigger = block.locator(".form-location-main").first
@@ -349,7 +419,7 @@ def fill_location(page, block, wait_seconds=40):
             continue
         if any(k in t for k in ("失败", "错误", "重试")):
             raise RuntimeError("定位失败：%s（请确认电脑已联网，并在浏览器弹窗中允许定位）" % t[:100])
-        log("定位成功：%s" % t[:100])
+        log("定位成功：%s" % (_mask_location(t) if mask else t[:100]))
         return t
     raise RuntimeError(
         "点击“定位当前位置”后 %d 秒内未获取到位置。常见原因：系统定位服务不可用、定位权限被拒、网络问题。"
@@ -426,6 +496,37 @@ def maybe_after_success(cfg, args):
 def body_indicates_success(body_text):
     """页面文字是否表示已提交成功。"""
     return any(k in (body_text or "") for k in SUCCESS_WORDS)
+
+
+def verify_already_submitted(ctx, url, wait_seconds=15):
+    """提交结果不确定时，另开页面重新打开表单，检查是否已显示“已提交/已填写过”。"""
+    check_page = ctx.new_page()
+    try:
+        try:
+            check_page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        except PlaywrightError:
+            return False
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            check_page.wait_for_timeout(700)
+            try:
+                body = check_page.locator("body").inner_text()
+            except PlaywrightError:
+                body = ""
+            if body_indicates_success(body) or any(k in body for k in ALREADY_WORDS):
+                return True
+            try:
+                if check_page.locator("div.question-main").count() > 0:
+                    # 表单已加载为可填写状态，说明尚未提交成功
+                    return False
+            except PlaywrightError:
+                pass
+        return False
+    finally:
+        try:
+            check_page.close()
+        except Exception:
+            pass
 
 
 def submission_summary(cfg):
@@ -692,28 +793,32 @@ def cmd_fill(cfg, args):
                     page.wait_for_timeout(wait_s * 1000)
 
             # 按配置顺序填写题目：默认兼容旧版固定四题配置，也可用 fields 自定义任意表单
+            mask_logs = bool(cfg.get("mask_logs", True))
             fields = cfg.get("fields")
             if fields:
                 for item in fields:
                     ftype = str(item.get("type", "text")).strip().lower()
                     title = str(item.get("title", "")).strip()
                     if ftype == "text":
-                        fill_simple(page, title, str(item.get("value", "")).strip())
+                        fill_simple(page, title, str(item.get("value", "")).strip(), mask=mask_logs)
                     elif ftype == "radio":
                         choose_radio(page, title, str(item.get("value", "")).strip())
                     elif ftype == "location":
-                        fill_location(page, page.locator("div.question-main", has_text=title).first)
+                        fill_location(page, page.locator("div.question-main", has_text=title).first, mask=mask_logs)
                     else:
                         raise RuntimeError("不支持的题目类型：%s（%s）" % (ftype, title))
             else:
-                fill_simple(page, "姓名", str(cfg["name"]).strip())
-                fill_simple(page, "班级", str(cfg["class_name"]).strip())
+                fill_simple(page, "姓名", str(cfg["name"]).strip(), mask=mask_logs)
+                fill_simple(page, "班级", str(cfg["class_name"]).strip(), mask=mask_logs)
                 choose_radio(page, "是否在校", cfg["in_school"])
-                fill_location(page, page.locator("div.question-main", has_text="地理位置").first)
+                fill_location(page, page.locator("div.question-main", has_text="地理位置").first, mask=mask_logs)
+
+            summary = masked_summary(cfg) if mask_logs else submission_summary(cfg)
+            log("填写内容摘要：%s" % summary)
 
             if args.dry_run:
                 shot = save_screenshot(page)
-                log("试填完成（未提交），截图：" + shot)
+                log("试填完成（未提交），截图：%s" % shot)
                 if not headless and getattr(sys.stdin, "isatty", lambda: False)():
                     try:
                         input("请检查浏览器窗口里的填写结果，确认无误后按回车键关闭浏览器...")
@@ -725,13 +830,27 @@ def cmd_fill(cfg, args):
             shot = save_screenshot(page)
             if ok:
                 MARKER_PATH.write_text(today, encoding="utf-8")
-                log("收集表填写并提交成功（%s），截图：%s" % (submission_summary(cfg), shot))
+                log("收集表填写并提交成功（%s），截图：%s" % (summary, shot))
                 maybe_after_success(cfg, args)
                 return 0
-            msg = "点击提交后未检测到成功提示，可能提交失败（必填校验/定位/网络/页面变化）。"
-            log("失败：" + msg + " 页面文字：" + " ".join(detail.split())[:200])
-            alert("收集表自动填写失败", msg + "\n截图：" + shot, do_alert)
-            return 4
+
+            # 提交结果不确定：页面没出现明确的成功提示，先重新打开表单确认是否其实已提交，避免重复提交
+            log("未检测到明确的成功提示，正在重新打开表单复核是否已经提交...")
+            try:
+                confirmed = verify_already_submitted(ctx, url)
+            except Exception as ve:
+                log("复核提交状态时出错：%r" % (ve,))
+                confirmed = False
+            if confirmed:
+                MARKER_PATH.write_text(today, encoding="utf-8")
+                log("复核结果：重新打开表单显示已提交，判定本次提交成功（%s），截图：%s" % (summary, shot))
+                maybe_after_success(cfg, args)
+                return 0
+            msg = ("点击提交后未检测到成功提示，也无法确认是否已提交（可能必填校验/定位/网络/页面变化）。"
+                   "为避免重复提交，本次不写入今日标记；请先打开收集表确认是否已提交，再决定是否手动补交。")
+            log("结果未知：" + msg + " 页面文字：" + " ".join(detail.split())[:200])
+            alert("收集表提交结果未知", msg + "\n截图：" + shot, do_alert)
+            return 6
         except Exception as e:
             log("发生异常：" + repr(e) + "\n" + traceback.format_exc())
             try:
@@ -858,7 +977,8 @@ def cmd_doctor(cfg, args):
 
     try:
         validate_for_fill(cfg)
-        item("OK", "配置", "必填项完整；%s" % submission_summary(cfg))
+        shown = masked_summary(cfg) if bool(cfg.get("mask_logs", True)) else submission_summary(cfg)
+        item("OK", "配置", "必填项完整；%s" % shown)
     except RuntimeError as e:
         item("FAIL", "配置", str(e))
     ov = cfg.get("geolocation_override")

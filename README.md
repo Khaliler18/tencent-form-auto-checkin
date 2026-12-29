@@ -79,7 +79,10 @@ pip install -r requirements.txt
 | `no_run_before_hour` | 该小时之前不自动填写（防止错过的旧任务在白天补跑），默认 `12`，设为 `0` 关闭 |
 | `after_success_action` | 定时任务提交成功后动作：`none` / `hibernate`（休眠）/ `shutdown`（关机）。手动双击 bat 不会触发 |
 | `random_delay_seconds` | 定时任务打开表单后随机等待 0~N 秒再填写（上限 600），默认 `0`；可避免同一时间大量并发提交 |
+| `mask_logs` | 日志脱敏，默认 `true`：日志里姓名/班级只保留首字、定位只记到区县（如 `山东省/青岛市/黄岛区/***`）；设为 `false` 可输出明文便于调试 |
 | `fields` | 可选：自定义题目列表，见下方「适配其他收集表」；为 `null` 时使用上面 name/class_name/in_school 的默认四题模式 |
+
+`form_url` 会校验必须是 `https://docs.qq.com/form/...` 的腾讯文档收集表链接；`geolocation_override` 会校验经纬度范围（纬度 -90~90、经度 -180~180），且只应填写你真实所在位置的坐标，不要用于伪造定位。
 
 ## 适配其他收集表（fields）
 
@@ -157,6 +160,13 @@ python auto_checkin.py --config other.json
 - **提示“点击提交后未检测到成功提示”**：看 `last_result.png` 是否其实已经「已提交」；不同表单成功页文案不同，可在 `SUCCESS_WORDS` 里补充关键词。
 - **定时任务没跑**：检查任务计划程序里的 `TencentFormAutoCheckin` 历史记录、任务时间、电源“允许使用唤醒定时器”是否开启。
 - **表单链接换了**：修改 `config.json` 的 `form_url`。
+
+## 隐私与登录态说明
+
+- `browser_profile/` 保存腾讯文档登录 Cookie（仅在本机）。**不要把它提交到 git 或发给别人**；要退出登录/换账号时，先关闭脚本与浏览器窗口，再删除 `browser_profile/` 文件夹，下次运行 `登录.bat` 重新扫码即可。
+- `run_log.txt` 默认脱敏（`mask_logs: true`）：不写完整姓名、班级和详细地址；但 `last_result.png` 截图会包含最近一次填写结果，每次运行覆盖只保留一张，可随时手动删除。
+- 方案 B（BIOS 定时开机 + `netplwiz` 自动登录）需要关闭 Windows 登录密码，会降低系统安全性，仅在了解风险且电脑物理环境可信时使用；优先推荐方案 A（休眠 + 唤醒定时器）。
+- 提交后若未检测到明确成功提示，脚本会**另开页面复核表单是否已提交**：确认已提交则记为成功；仍无法确认则回报「结果未知」、**不写入今日标记**并弹窗提醒先确认，避免重复提交。
 
 ## 免责声明
 

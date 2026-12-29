@@ -9,5 +9,6 @@
   "no_run_before_hour": 12,
   "after_success_action": "none",
   "random_delay_seconds": 0,
+  "mask_logs": true,
   "fields": null
 }

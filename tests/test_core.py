@@ -93,6 +93,31 @@ class TaskXmlTest(unittest.TestCase):
         self.assertEqual(A._minus_minutes("00:02", 5), "23:57")
 
 
+class UrlAndPrivacyTest(unittest.TestCase):
+    def test_form_url_rules(self):
+        self.assertIsNone(A.check_form_url("https://docs.qq.com/form/page/ABC"))
+        for bad in ("http://docs.qq.com/form/page/ABC", "https://evil.com/form/page/ABC",
+                    "https://docs.qq.com/sheet/ABC", ""):
+            self.assertIsNotNone(A.check_form_url(bad), bad)
+            with self.assertRaises(RuntimeError):
+                A.validate_for_fill(base_cfg(form_url=bad))
+
+    def test_geolocation_range(self):
+        for bad in ({"latitude": 91, "longitude": 120}, {"latitude": 35, "longitude": -181}):
+            with self.assertRaises(RuntimeError):
+                A.validate_for_fill(base_cfg(geolocation_override=bad))
+        A.validate_for_fill(base_cfg(geolocation_override={"latitude": 35.94, "longitude": 120.17}))
+
+    def test_masking(self):
+        self.assertEqual(A._mask("黄凯乐"), "黄**")
+        loc = A._mask_location("山东省/青岛市/黄岛区/中国石油大学(华东)(唐岛湾校区)研究生公寓1号楼 获取定位 重置")
+        self.assertEqual(loc, "山东省/青岛市/黄岛区/***")
+        self.assertNotIn("研究生公寓", loc)
+        s = A.masked_summary(base_cfg(name="黄凯乐"))
+        self.assertIn("黄**", s)
+        self.assertNotIn("黄凯乐", s)
+
+
 class DetectTest(unittest.TestCase):
     def test_success_words(self):
         self.assertTrue(A.body_indicates_success("已提交 复制此表 查看详情 生成凭证"))
@@ -117,6 +142,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg["no_run_before_hour"], 12)
         self.assertEqual(cfg["after_success_action"], "none")
         self.assertTrue(cfg["alert_on_failure"])
+        self.assertTrue(cfg["mask_logs"])
         self.assertFalse(cfg["headless"])
 
     def test_load_config_missing(self):
