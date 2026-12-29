@@ -1,0 +1,20 @@
+# 个人配置（含姓名、班级、收集表链接），不要提交
+config.json
+
+# 浏览器登录态（Cookie）目录，绝对不要提交
+browser_profile/
+
+# 运行产物
+run_log.txt
+last_result.png
+last_submit.txt
+*.log
+*.png
+!docs/*.png
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/

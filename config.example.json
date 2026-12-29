@@ -1,0 +1,11 @@
+{
+  "form_url": "https://docs.qq.com/form/page/请替换为你的收集表ID",
+  "name": "你的姓名",
+  "class_name": "你的班级",
+  "in_school": "是",
+  "headless": false,
+  "alert_on_failure": true,
+  "geolocation_override": null,
+  "no_run_before_hour": 12,
+  "after_success_action": "none"
+}
