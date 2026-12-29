@@ -18,6 +18,7 @@ import argparse
 import ctypes
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -38,14 +39,38 @@ LOG_PATH = BASE_DIR / "run_log.txt"
 SHOT_PATH = BASE_DIR / "last_result.png"
 MARKER_PATH = BASE_DIR / "last_submit.txt"
 TASK_NAME = "TencentFormAutoCheckin"
+LOG_MAX_BYTES = 2 * 1024 * 1024
 
 DEFAULT_FORM_URL = ""
-SUCCESS_WORDS = ("提交成功", "填写成功", "感谢你的填写", "已成功提交", "提交完成", "已收到你的填写", "已提交", "生成凭证", "查看详情")
+SUCCESS_WORDS = (
+    "提交成功", "填写成功", "感谢你的填写", "已成功提交", "提交完成", "已收到你的填写",
+    "已提交", "生成凭证", "查看详情", "复制此表", "成功提交", "填写完成", "已成功填写",
+)
 ALREADY_WORDS = ("已填写过该收集表", "你已填写过", "已提交过该收集表", "已参加过该收集表", "已提交")
 STOPPED_WORDS = ("已停止收集", "收集已结束", "停止收集", "收集表已结束")
+VALIDATION_HINTS = ("请填写", "请选择", "必填", "不能为空", "请完成")
+
+_log_rotated = False
+
+
+def _rotate_log_if_needed():
+    """日志超过 2MB 时轮转为 run_log.old.txt，避免无限增长。"""
+    global _log_rotated
+    if _log_rotated:
+        return
+    _log_rotated = True
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > LOG_MAX_BYTES:
+            old = LOG_PATH.with_name("run_log.old.txt")
+            if old.exists():
+                old.unlink()
+            LOG_PATH.replace(old)
+    except OSError:
+        pass
 
 
 def log(msg):
+    _rotate_log_if_needed()
     line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line)
     try:
@@ -55,14 +80,34 @@ def log(msg):
         pass
 
 
+_ALERT_SNIPPET = (
+    "import ctypes,sys;"
+    "ctypes.windll.user32.MessageBoxW(0, sys.argv[2], sys.argv[1], 0x40000 | 0x30 | 0x10000)"
+)
+
+
 def alert(title, msg, enabled=True):
-    """在后台(定时任务)运行时，失败后弹一个置顶消息框提醒。"""
+    """在后台(定时任务)运行时，失败后弹一个置顶消息框提醒。
+
+    用独立子进程弹窗，避免阻塞主进程：否则用户不点“确定”时脚本一直卡在
+    alert()，浏览器无法关闭、browser_profile 被锁住，后续运行会启动失败。
+    """
     if not enabled:
         return
     try:
-        ctypes.windll.user32.MessageBoxW(0, msg, title, 0x40000 | 0x30 | 0x10000)
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pythonw) if pythonw.exists() else sys.executable
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            [exe, "-c", _ALERT_SNIPPET, str(title), str(msg)],
+            creationflags=creationflags,
+            close_fds=True,
+        )
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.MessageBoxW(0, msg, title, 0x40000 | 0x30 | 0x10000)
+        except Exception:
+            pass
 
 
 def load_config(path=CONFIG_PATH):
@@ -77,9 +122,10 @@ def load_config(path=CONFIG_PATH):
     cfg.setdefault("alert_on_failure", True)
     cfg.setdefault("geolocation_override", None)
     cfg.setdefault("no_run_before_hour", 12)
+    cfg.setdefault("fields", None)
+    cfg.setdefault("random_delay_seconds", 0)
     if "after_success_action" not in cfg:
-        # 兼容旧配置：shutdown_after_success=true 等价于 after_success_action="shutdown"
-        cfg["after_success_action"] = "shutdown" if cfg.get("shutdown_after_success") else "none"
+        cfg["after_success_action"] = "none"
     return cfg
 
 
@@ -87,12 +133,6 @@ def validate_for_fill(cfg):
     errs = []
     if not str(cfg.get("form_url", "")).strip().startswith("http"):
         errs.append("form_url（腾讯文档收集表链接，形如 https://docs.qq.com/form/page/xxxx）")
-    if not str(cfg.get("name", "")).strip():
-        errs.append("name（姓名）")
-    if not str(cfg.get("class_name", "")).strip():
-        errs.append("class_name（班级）")
-    if cfg.get("in_school") not in ("是", "否"):
-        errs.append("in_school（只能填 是 或 否）")
     ov = cfg.get("geolocation_override")
     if ov is not None:
         try:
@@ -100,6 +140,29 @@ def validate_for_fill(cfg):
             float(ov["longitude"])
         except Exception:
             errs.append("geolocation_override（需要 latitude 和 longitude 两个数字，或直接设为 null）")
+    fields = cfg.get("fields")
+    if fields is None:
+        # 兼容旧版固定四题配置
+        if not str(cfg.get("name", "")).strip():
+            errs.append("name（姓名）")
+        if not str(cfg.get("class_name", "")).strip():
+            errs.append("class_name（班级）")
+        if cfg.get("in_school") not in ("是", "否"):
+            errs.append("in_school（只能填 是 或 否）")
+    elif not isinstance(fields, list) or not fields:
+        errs.append("fields（必须是题目列表，例如 [{\"title\": \"姓名\", \"type\": \"text\", \"value\": \"张三\"}]）")
+    else:
+        for i, item in enumerate(fields):
+            if not isinstance(item, dict):
+                errs.append("fields[%d]（应为对象）" % i)
+                continue
+            if not str(item.get("title", "")).strip():
+                errs.append("fields[%d].title（题目名称）" % i)
+            ftype = str(item.get("type", "text")).strip().lower()
+            if ftype not in ("text", "radio", "location"):
+                errs.append("fields[%d].type（支持 text / radio / location）" % i)
+            elif ftype in ("text", "radio") and not str(item.get("value", "")).strip():
+                errs.append("fields[%d].value（题目的答案）" % i)
     if errs:
         raise RuntimeError("config.json 还没配置好，请修改：%s" % "、".join(errs))
 
@@ -360,10 +423,41 @@ def maybe_after_success(cfg, args):
         log("调用自动%s失败：%r" % (name, e))
 
 
+def body_indicates_success(body_text):
+    """页面文字是否表示已提交成功。"""
+    return any(k in (body_text or "") for k in SUCCESS_WORDS)
+
+
+def submission_summary(cfg):
+    """返回本次提交内容的简短描述（用于日志）。"""
+    fields = cfg.get("fields")
+    if fields:
+        parts = []
+        for item in fields:
+            ftype = str(item.get("type", "text")).lower()
+            if ftype == "location":
+                parts.append("%s=已定位" % item.get("title"))
+            else:
+                parts.append("%s=%s" % (item.get("title"), item.get("value", "")))
+        return "，".join(parts)
+    return "姓名=%s，班级=%s，是否在校=%s" % (cfg.get("name"), cfg.get("class_name"), cfg.get("in_school"))
+
+
 def submit_form(page):
     btn = _find_submit_button(page)
     if btn is None:
         raise RuntimeError("未找到“提交”按钮（可能页面结构变化或登录失效）")
+    requests = []
+
+    def _on_response(resp):
+        try:
+            if resp.request.method in ("POST", "PUT"):
+                requests.append("%s %s -> HTTP %s" % (
+                    resp.request.method, resp.url.split("?")[0][:120], resp.status))
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
     btn.scroll_into_view_if_needed()
     btn.click(timeout=15000)
     log("已点击提交，等待结果...")
@@ -388,8 +482,13 @@ def submit_form(page):
             body = page.locator("body").inner_text()
         except PlaywrightError:
             body = ""
-        if any(k in body for k in SUCCESS_WORDS):
+        if body_indicates_success(body):
             return True, body
+    if requests:
+        log("提交后的请求记录（供排查）：" + "；".join(requests[-5:]))
+    hints = [k for k in VALIDATION_HINTS if k in body]
+    if hints:
+        log("页面上出现了表单校验提示词：%s" % "、".join(hints))
     return False, body
 
 
@@ -581,11 +680,36 @@ def cmd_fill(cfg, args):
                 except PlaywrightError:
                     body_text = ""
 
-            # 按顺序填写四个问题
-            fill_simple(page, "姓名", str(cfg["name"]).strip())
-            fill_simple(page, "班级", str(cfg["class_name"]).strip())
-            choose_radio(page, "是否在校", cfg["in_school"])
-            fill_location(page, page.locator("div.question-main", has_text="地理位置").first)
+            # 定时任务可配置随机延迟，避免同一时刻大量并发提交
+            try:
+                max_delay = max(0, min(600, int(cfg.get("random_delay_seconds") or 0)))
+            except (TypeError, ValueError):
+                max_delay = 0
+            if max_delay and args.scheduled and not args.dry_run:
+                wait_s = random.randint(0, max_delay)
+                if wait_s:
+                    log("随机等待 %d 秒后开始填写（random_delay_seconds=%d）..." % (wait_s, max_delay))
+                    page.wait_for_timeout(wait_s * 1000)
+
+            # 按配置顺序填写题目：默认兼容旧版固定四题配置，也可用 fields 自定义任意表单
+            fields = cfg.get("fields")
+            if fields:
+                for item in fields:
+                    ftype = str(item.get("type", "text")).strip().lower()
+                    title = str(item.get("title", "")).strip()
+                    if ftype == "text":
+                        fill_simple(page, title, str(item.get("value", "")).strip())
+                    elif ftype == "radio":
+                        choose_radio(page, title, str(item.get("value", "")).strip())
+                    elif ftype == "location":
+                        fill_location(page, page.locator("div.question-main", has_text=title).first)
+                    else:
+                        raise RuntimeError("不支持的题目类型：%s（%s）" % (ftype, title))
+            else:
+                fill_simple(page, "姓名", str(cfg["name"]).strip())
+                fill_simple(page, "班级", str(cfg["class_name"]).strip())
+                choose_radio(page, "是否在校", cfg["in_school"])
+                fill_location(page, page.locator("div.question-main", has_text="地理位置").first)
 
             if args.dry_run:
                 shot = save_screenshot(page)
@@ -601,8 +725,7 @@ def cmd_fill(cfg, args):
             shot = save_screenshot(page)
             if ok:
                 MARKER_PATH.write_text(today, encoding="utf-8")
-                log("收集表填写并提交成功（姓名=%s，班级=%s，是否在校=%s），截图：%s" % (
-                    cfg["name"], cfg["class_name"], cfg["in_school"], shot))
+                log("收集表填写并提交成功（%s），截图：%s" % (submission_summary(cfg), shot))
                 maybe_after_success(cfg, args)
                 return 0
             msg = "点击提交后未检测到成功提示，可能提交失败（必填校验/定位/网络/页面变化）。"
@@ -622,6 +745,201 @@ def cmd_fill(cfg, args):
                 ctx.close()
             except Exception:
                 pass
+
+
+def _decode_console(raw):
+    """解码命令行工具输出：不同 Windows 语言/编码下可能是 UTF-8 或 GBK。"""
+    data = raw or b""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("gbk", errors="ignore")
+
+
+def _powercfg(argv):
+    try:
+        r = subprocess.run(["powercfg"] + argv, capture_output=True, timeout=15)
+        out = _decode_console(r.stdout) + _decode_console(r.stderr)
+        return r.returncode, out
+    except Exception as e:
+        return 1, str(e)
+
+
+def _find_chrome_exe():
+    roots = [
+        os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+        os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+        os.environ.get("LOCALAPPDATA", ""),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        exe = Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+        if exe.exists():
+            return exe
+    return None
+
+
+def cmd_inspect(cfg, args):
+    """打印当前收集表的题目、题型与选项，便于适配其他表单或排查表单改版。"""
+    url = str(cfg.get("form_url", "")).strip()
+    if not url.startswith("http"):
+        log("失败：config.json 里的 form_url 还没填。")
+        return 1
+    headless = bool(cfg.get("headless", False)) and not args.headed
+    with sync_playwright() as p:
+        ctx = launch_context(p, cfg, headless)
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            open_form(page, url)
+            state = page_state(page)
+            print("页面状态：%s" % state)
+            if state != "ready":
+                print("未登录或表单未加载，请先双击「登录.bat」扫码登录后再试。")
+                return 2
+            schema = page.evaluate("""() => {
+                const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                const qs = [...document.querySelectorAll('div.question-main')];
+                return qs.map((q, i) => {
+                    const titleEl = q.querySelector('[class*="question-title"] .question-title-text, [class*="title-text"], .question-title');
+                    let title = clean(titleEl ? titleEl.innerText : '');
+                    if (!title) {
+                        const lines = (q.innerText || '').split('\\n').map(clean).filter(Boolean);
+                        title = lines[1] || lines[0] || '';
+                    }
+                    const radios = [...q.querySelectorAll("[role='radio']")].map(e => clean(e.innerText)).filter(Boolean);
+                    const checks = [...q.querySelectorAll("[role='checkbox']")].map(e => clean(e.innerText)).filter(Boolean);
+                    const hasLocation = !!q.querySelector('.form-location');
+                    const hasSelect = !!q.querySelector('select');
+                    const hasText = !!q.querySelector('textarea') || q.querySelectorAll('input[type="text"], input:not([type])').length > 0;
+                    let type = 'unknown';
+                    if (hasLocation) type = 'location';
+                    else if (radios.length) type = 'radio';
+                    else if (checks.length) type = 'checkbox';
+                    else if (hasSelect) type = 'select';
+                    else if (hasText) type = 'text';
+                    const out = {index: i + 1, title, type};
+                    if (radios.length) out.options = radios;
+                    if (checks.length) out.options = checks;
+                    return out;
+                });
+            }""")
+            print(json.dumps(schema, ensure_ascii=False, indent=2))
+            out_path = BASE_DIR / "form_schema.json"
+            out_path.write_text(json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8")
+            print("已把表单结构保存到：%s" % out_path)
+            return 0
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+def cmd_doctor(cfg, args):
+    """一键体检：环境、配置、登录态、定位、定时任务、休眠与唤醒定时器。"""
+    results = []
+
+    def item(level, name, detail):
+        results.append((level, name, detail))
+        print("[%s] %s：%s" % (level, name, detail))
+
+    if sys.version_info >= (3, 9):
+        item("OK", "Python", "%s.%s.%s" % sys.version_info[:3])
+    else:
+        item("FAIL", "Python", "版本过低，需要 Python 3.9+（当前 %s）" % ".".join(map(str, sys.version_info[:3])))
+    chrome = _find_chrome_exe()
+    if chrome:
+        item("OK", "Chrome", str(chrome))
+    else:
+        item("FAIL", "Chrome", "未在默认路径找到 Google Chrome，请安装或确认 channel=chrome 可用")
+
+    try:
+        validate_for_fill(cfg)
+        item("OK", "配置", "必填项完整；%s" % submission_summary(cfg))
+    except RuntimeError as e:
+        item("FAIL", "配置", str(e))
+    ov = cfg.get("geolocation_override")
+    if ov:
+        item("OK", "定位覆盖", "固定坐标 %s, %s" % (ov.get("latitude"), ov.get("longitude")))
+    else:
+        item("OK", "定位覆盖", "未设置，使用电脑真实定位")
+
+    code, out = _run_schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
+    if code == 0:
+        detail = "任务 %s 已创建" % TASK_NAME
+        m = re.search(r"(?:Next Run Time|下次运行时间)\s*[:：]\s*(.+)", out, re.I)
+        if m:
+            detail += "，下次运行：%s" % m.group(1).strip()
+        item("OK", "定时任务", detail)
+    else:
+        item("WARN", "定时任务", "未找到任务 %s（双击「设置每日定时任务.bat」创建）" % TASK_NAME)
+
+    code, out = _powercfg(["/a"])
+    avail = re.split(r"没有以下睡眠状态|The following sleep states are not available", out)[0]
+    if "休眠" in avail or "Hibernate" in avail:
+        item("OK", "休眠", "已启用")
+    else:
+        item("WARN", "休眠", "未启用（管理员运行 powercfg /hibernate on）")
+    code, out = _powercfg(["/q", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE"])
+    ac = re.search(r"(?:当前交流电源设置索引|AC Power Setting Index)[^\n]*?(0x[0-9a-fA-F]+)", out)
+    dc = re.search(r"(?:当前直流电源设置索引|DC Power Setting Index)[^\n]*?(0x[0-9a-fA-F]+)", out)
+    if ac and dc:
+        ac_on = int(ac.group(1), 16) == 1
+        dc_on = int(dc.group(1), 16) == 1
+        if ac_on and dc_on:
+            item("OK", "唤醒定时器", "交流/电池均已允许唤醒")
+        else:
+            item("WARN", "唤醒定时器", "未完全启用（交流=%s，电池=%s；需用 powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1 开启）"
+                 % (ac.group(1), dc.group(1)))
+    else:
+        item("WARN", "唤醒定时器", "无法读取当前设置，请手动运行 powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE 查看")
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        marked = MARKER_PATH.exists() and MARKER_PATH.read_text(encoding="utf-8").strip() == today
+    except OSError:
+        marked = False
+    item("OK", "今日状态", ("今天（%s）已成功提交过" % today) if marked else "今天（%s）尚未提交" % today)
+
+    url = str(cfg.get("form_url", "")).strip()
+    if not url.startswith("http"):
+        item("FAIL", "登录态", "form_url 未填写，无法检查")
+    else:
+        try:
+            with sync_playwright() as p:
+                ctx = launch_context(p, cfg, headless=True)
+                try:
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    state = page_state(page)
+                    for _ in range(20):
+                        if state in ("ready", "need_login"):
+                            break
+                        page.wait_for_timeout(500)
+                        state = page_state(page)
+                    qcount = page.locator("div.question-main").count()
+                finally:
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+            if state == "ready":
+                item("OK", "登录态", "有效，表单已加载（共 %d 题）" % qcount)
+            elif state == "need_login":
+                item("FAIL", "登录态", "未登录或已过期，请双击「登录.bat」重新扫码")
+            else:
+                item("WARN", "登录态", "页面未就绪（网络问题、链接错误或页面结构变化，可运行 --inspect 查看）")
+        except Exception as e:
+            item("WARN", "登录态", "检查失败：%s（可能浏览器配置被占用，可先关闭残留 Chrome 窗口）"
+                 % str(e).splitlines()[0][:120])
+
+    bad = [r for r in results if r[0] == "FAIL"]
+    warn = [r for r in results if r[0] == "WARN"]
+    print("体检完成：%d 项通过，%d 项警告，%d 项失败。" % (len(results) - len(bad) - len(warn), len(warn), len(bad)))
+    return 0 if not bad else 1
 
 
 def build_task_xml(run_time, exe=None):
@@ -702,7 +1020,7 @@ def build_task_xml(run_time, exe=None):
 
 def _run_schtasks(argv):
     r = subprocess.run(["schtasks"] + argv, capture_output=True)
-    out = (r.stdout or b"").decode("gbk", errors="ignore") + (r.stderr or b"").decode("gbk", errors="ignore")
+    out = _decode_console(r.stdout) + _decode_console(r.stderr)
     return r.returncode, out.strip()
 
 
@@ -780,6 +1098,8 @@ def main():
     parser.add_argument("--config", default=str(CONFIG_PATH), help="配置文件路径")
     parser.add_argument("--install-task", nargs="?", const="", default=None, metavar="HH:MM", help="设置每日定时任务")
     parser.add_argument("--remove-task", action="store_true", help="删除定时任务")
+    parser.add_argument("--doctor", action="store_true", help="一键体检：环境/配置/登录态/定时任务/休眠与唤醒")
+    parser.add_argument("--inspect", action="store_true", help="查看并保存当前表单的题目、题型和选项（form_schema.json）")
     args = parser.parse_args()
 
     if args.install_task is not None:
@@ -795,6 +1115,11 @@ def main():
 
     if args.login:
         return cmd_login(cfg)
+
+    if args.doctor:
+        return cmd_doctor(cfg, args)
+    if args.inspect:
+        return cmd_inspect(cfg, args)
 
     try:
         return cmd_fill(cfg, args)

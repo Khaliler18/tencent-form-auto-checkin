@@ -7,5 +7,7 @@
   "alert_on_failure": true,
   "geolocation_override": null,
   "no_run_before_hour": 12,
-  "after_success_action": "none"
+  "after_success_action": "none",
+  "random_delay_seconds": 0,
+  "fields": null
 }

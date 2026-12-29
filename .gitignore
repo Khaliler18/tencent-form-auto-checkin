@@ -6,6 +6,8 @@ browser_profile/
 
 # 运行产物
 run_log.txt
+run_log.old.txt
+form_schema.json
 last_result.png
 last_submit.txt
 *.log

@@ -15,8 +15,10 @@
   - 当天已提交过不会重复提交
 - **定时 + 离线执行**：任务带“唤醒计算机运行”，支持“休眠代替关机”方案；也支持传统 BIOS 定时开机 + 自动登录方案
 - **填完自动休眠/关机**（可配置），且检测到你正在用电脑时不会强制休眠
-- **失败提醒**：弹窗提示原因，同时保存 `last_result.png` 截图与 `run_log.txt` 日志
-- **防误交**：可设置“几点之前不自动填写”，避免错过的旧任务在白天被补跑
+- **失败提醒**：独立子进程弹窗提示原因（不阻塞脚本退出和关闭浏览器），同时保存 `last_result.png` 截图与 `run_log.txt` 日志（超过 2MB 自动轮转）
+- **防误交**：可设置“几点之前不自动填写”，避免错过的旧任务在白天被补跑；定时任务可选随机延迟避免并发撞车
+- **通用题目配置**：可用 `fields` 自定义任意题目（文本 / 单选 / 定位），不限于默认的姓名、班级、是否在校、地理位置
+- **自带排查工具**：`--doctor` 一键体检环境/登录态/任务/休眠唤醒；`--inspect` 导出表单题目结构，方便适配其他表单
 
 ## 文件说明
 
@@ -32,8 +34,11 @@
 | `设置每日定时任务.bat` | 设置每天自动填写的时间 |
 | `删除定时任务.bat` | 删除定时任务 |
 | `休眠.bat` | 一键让电脑休眠（配合定时唤醒方案） |
+| `体检.bat` | 一键体检：Python/Chrome/配置/登录态/定时任务/休眠与唤醒定时器 |
+| `查看表单结构.bat` | 导出当前表单的题目、题型与选项到 `form_schema.json` |
+| `tests/` | 纯逻辑单元测试（不启动浏览器，`python -m unittest discover -s tests`） |
 | `browser_profile/` | 登录态与浏览器数据（**不提交到 git**） |
-| `run_log.txt` / `last_result.png` / `last_submit.txt` | 运行日志、最近一次截图、当日已提交标记（不提交到 git） |
+| `run_log.txt` / `last_result.png` / `last_submit.txt` / `form_schema.json` | 运行日志、最近一次截图、当日已提交标记、表单结构（不提交到 git） |
 
 ## 环境要求
 
@@ -73,6 +78,37 @@ pip install -r requirements.txt
 | `geolocation_override` | 可选：固定浏览器定位坐标 `{"latitude": 35.94, "longitude": 120.17}`；`null` 表示使用电脑真实定位。**只填你真实所在位置，不要用来伪造定位** |
 | `no_run_before_hour` | 该小时之前不自动填写（防止错过的旧任务在白天补跑），默认 `12`，设为 `0` 关闭 |
 | `after_success_action` | 定时任务提交成功后动作：`none` / `hibernate`（休眠）/ `shutdown`（关机）。手动双击 bat 不会触发 |
+| `random_delay_seconds` | 定时任务打开表单后随机等待 0~N 秒再填写（上限 600），默认 `0`；可避免同一时间大量并发提交 |
+| `fields` | 可选：自定义题目列表，见下方「适配其他收集表」；为 `null` 时使用上面 name/class_name/in_school 的默认四题模式 |
+
+## 适配其他收集表（fields）
+
+如果表单题目不是默认的「姓名 / 班级 / 是否在校 / 地理位置」，可用 `fields` 按顺序配置，支持 `text`（文本）、`radio`（单选）、`location`（地理位置）：
+
+```json
+{
+  "form_url": "https://docs.qq.com/form/page/你的表单ID",
+  "geolocation_override": null,
+  "fields": [
+    {"title": "姓名", "type": "text", "value": "张三"},
+    {"title": "学号", "type": "text", "value": "20250001"},
+    {"title": "是否在校", "type": "radio", "value": "是"},
+    {"title": "地理位置", "type": "location"}
+  ]
+}
+```
+
+`title` 填表单上显示的题目名称（可先运行 `查看表单结构.bat` 查看准确名称）；`radio` 的 `value` 填选项文字（如 `是` / `否`）。使用 `fields` 时不需要再填 `name` / `class_name` / `in_school`。
+
+## 排查工具
+
+```powershell
+python auto_checkin.py --doctor    # 一键体检：Python/Chrome/配置/登录态/定时任务/休眠/唤醒定时器/今日状态
+python auto_checkin.py --inspect   # 导出当前表单题目结构到 form_schema.json
+```
+
+- `--doctor` 发现失败项会给出对应修复提示；适合在“明明设了定时任务却没跑”时先自查。
+- `--inspect` 打开表单（不填写不提交），把每道题的题目、题型、选项保存到 `form_schema.json`，供填写 `fields` 或表单改版后对照。
 
 ## 让电脑“休眠/关机”时也能自动填写
 
@@ -108,6 +144,8 @@ python auto_checkin.py --headed --anytime # 立即填写并提交
 python auto_checkin.py --install-task 21:31   # 设置每天 21:31 定时任务
 python auto_checkin.py --remove-task      # 删除定时任务
 python auto_checkin.py --force            # 忽略“今日已提交”标记
+python auto_checkin.py --doctor           # 一键体检
+python auto_checkin.py --inspect          # 查看并保存表单题目结构
 python auto_checkin.py --config other.json
 ```
 
