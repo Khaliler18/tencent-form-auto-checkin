@@ -1,6 +1,2 @@
 @echo off
-chcp 65001 >nul
-cd /d "%~dp0"
-python auto_checkin.py --install-task
-echo.
-pause
+call "%~dp0_run.bat" --install-task

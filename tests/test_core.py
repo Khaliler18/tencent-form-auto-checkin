@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""核心纯逻辑的单元测试：不启动浏览器，可在 CI 中直接运行。"""
+"""核心纯逻辑的单元测试：不启动浏览器，可在 CI 中直接运行。
+
+注意：本文件中的姓名、班级、地址等全部为虚构示例数据，不要写入真实个人信息。
+"""
 import json
 import sys
 import tempfile
@@ -15,7 +18,7 @@ def base_cfg(**extra):
     cfg = {
         "form_url": "https://docs.qq.com/form/page/EXAMPLE",
         "name": "张三",
-        "class_name": "计算机2502班",
+        "class_name": "示例班级",
         "in_school": "是",
         "geolocation_override": None,
     }
@@ -108,22 +111,72 @@ class UrlAndPrivacyTest(unittest.TestCase):
                 A.validate_for_fill(base_cfg(geolocation_override=bad))
         A.validate_for_fill(base_cfg(geolocation_override={"latitude": 35.94, "longitude": 120.17}))
 
+    def test_screenshot_policy_validation(self):
+        A.validate_for_fill(base_cfg(save_screenshot="on_failure"))
+        A.validate_for_fill(base_cfg(save_screenshot="always"))
+        A.validate_for_fill(base_cfg(save_screenshot="never"))
+        with self.assertRaises(RuntimeError):
+            A.validate_for_fill(base_cfg(save_screenshot="sometimes"))
+
     def test_masking(self):
-        self.assertEqual(A._mask("黄凯乐"), "黄**")
-        loc = A._mask_location("山东省/青岛市/黄岛区/中国石油大学(华东)(唐岛湾校区)研究生公寓1号楼 获取定位 重置")
-        self.assertEqual(loc, "山东省/青岛市/黄岛区/***")
-        self.assertNotIn("研究生公寓", loc)
-        s = A.masked_summary(base_cfg(name="黄凯乐"))
-        self.assertIn("黄**", s)
-        self.assertNotIn("黄凯乐", s)
+        self.assertEqual(A._mask("王小明"), "王**")
+        loc = A._mask_location("示例省/示例市/示例区/示例路1号 获取定位 重置")
+        self.assertEqual(loc, "示例省/示例市/示例区/***")
+        self.assertNotIn("示例路1号", loc)
+        s = A.masked_summary(base_cfg(name="王小明"))
+        self.assertIn("王**", s)
+        self.assertNotIn("王小明", s)
+
+
+class _FakeLocator:
+    def __init__(self, n=0):
+        self._n = n
+
+    @property
+    def first(self):
+        return self
+
+    def is_visible(self):
+        return False
+
+    def count(self):
+        return self._n
+
+
+class _FakePage:
+    """模拟 Playwright Page，仅用于测试 page_state 的题目数量判断。"""
+
+    def __init__(self, questions):
+        self._q = questions
+
+    def get_by_text(self, *a, **k):
+        return _FakeLocator(0)
+
+    def get_by_role(self, *a, **k):
+        return _FakeLocator(0)
+
+    def locator(self, selector):
+        return _FakeLocator(self._q if selector == "div.question-main" else 0)
 
 
 class DetectTest(unittest.TestCase):
-    def test_success_words(self):
+    def test_page_state_min_questions(self):
+        self.assertEqual(A.page_state(_FakePage(1)), "ready")
+        self.assertEqual(A.page_state(_FakePage(0)), "unknown")
+        self.assertEqual(A.page_state(_FakePage(3), 4), "unknown")
+        self.assertEqual(A.page_state(_FakePage(4), 4), "ready")
+
+    def test_success_words_tightened(self):
         self.assertTrue(A.body_indicates_success("已提交 复制此表 查看详情 生成凭证"))
         self.assertTrue(A.body_indicates_success("感谢你的填写"))
+        self.assertTrue(A.body_indicates_success("提交成功"))
         self.assertFalse(A.body_indicates_success("收集暂未开始"))
         self.assertFalse(A.body_indicates_success(""))
+        # 单独出现“已提交”不再直接判成功，需带结果页特征或明确成功文案
+        self.assertFalse(A.body_indicates_success("已提交"))
+        self.assertTrue(A.page_shows_submitted("你已填写过该收集表"))
+        self.assertTrue(A.page_shows_submitted("已提交 生成凭证"))
+        self.assertFalse(A.page_shows_submitted("已提交份数 0"))
 
     def test_submission_summary_legacy(self):
         s = A.submission_summary(base_cfg())
@@ -143,6 +196,10 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg["after_success_action"], "none")
         self.assertTrue(cfg["alert_on_failure"])
         self.assertTrue(cfg["mask_logs"])
+        self.assertEqual(cfg["save_screenshot"], "on_failure")
+        self.assertEqual(cfg["location_timeout_seconds"], 40)
+        self.assertEqual(cfg["idle_skip_hibernate_seconds"], 90)
+        self.assertEqual(cfg["shutdown_delay_seconds"], 30)
         self.assertFalse(cfg["headless"])
 
     def test_load_config_missing(self):

@@ -45,9 +45,10 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_FORM_URL = ""
 SUCCESS_WORDS = (
     "提交成功", "填写成功", "感谢你的填写", "已成功提交", "提交完成", "已收到你的填写",
-    "已提交", "生成凭证", "查看详情", "复制此表", "成功提交", "填写完成", "已成功填写",
+    "成功提交", "填写完成", "已成功填写",
 )
-ALREADY_WORDS = ("已填写过该收集表", "你已填写过", "已提交过该收集表", "已参加过该收集表", "已提交")
+ALREADY_WORDS = ("已填写过该收集表", "你已填写过", "已提交过该收集表", "已参加过该收集表", "已提交过", "你已提交")
+RESULT_HINTS = ("生成凭证", "查看详情", "复制此表")
 STOPPED_WORDS = ("已停止收集", "收集已结束", "停止收集", "收集表已结束")
 VALIDATION_HINTS = ("请填写", "请选择", "必填", "不能为空", "请完成")
 
@@ -126,6 +127,10 @@ def load_config(path=CONFIG_PATH):
     cfg.setdefault("fields", None)
     cfg.setdefault("random_delay_seconds", 0)
     cfg.setdefault("mask_logs", True)
+    cfg.setdefault("save_screenshot", "on_failure")
+    cfg.setdefault("location_timeout_seconds", 40)
+    cfg.setdefault("idle_skip_hibernate_seconds", 90)
+    cfg.setdefault("shutdown_delay_seconds", 30)
     if "after_success_action" not in cfg:
         cfg["after_success_action"] = "none"
     return cfg
@@ -164,6 +169,8 @@ def validate_for_fill(cfg):
         except Exception:
             errs.append("geolocation_override（latitude/longitude 需为合法经纬度：纬度 -90~90、经度 -180~180；"
                         "仅限填写你真实所在位置的坐标，不要用于伪造定位）")
+    if str(cfg.get("save_screenshot", "on_failure")).strip().lower() not in ("always", "on_failure", "never"):
+        errs.append("save_screenshot（只能是 always / on_failure / never）")
     fields = cfg.get("fields")
     if fields is None:
         # 兼容旧版固定四题配置
@@ -223,8 +230,12 @@ def open_form(page, url):
     page.wait_for_timeout(1200)
 
 
-def page_state(page):
-    """返回 need_login=未登录 / ready=已登录且表单已加载 / unknown=页面未就绪"""
+def page_state(page, min_questions=1):
+    """返回 need_login=未登录 / ready=已登录且表单已加载 / unknown=页面未就绪
+
+    min_questions：至少出现多少道题才算加载完成（默认 1；填写时传配置的题目数，
+    这样自定义 fields 少于 4 题的表单也能被正确识别）。
+    """
     try:
         if page.get_by_text("收集表登录后才能填写").first.is_visible():
             return "need_login"
@@ -236,14 +247,23 @@ def page_state(page):
     except PlaywrightError:
         pass
     try:
-        if page.locator("div.question-main").count() >= 4:
+        if page.locator("div.question-main").count() >= max(1, int(min_questions)):
             return "ready"
     except PlaywrightError:
         pass
     return "unknown"
 
 
-def save_screenshot(page):
+def _screenshot_policy(cfg):
+    v = str((cfg or {}).get("save_screenshot", "on_failure")).strip().lower()
+    return v if v in ("always", "on_failure", "never") else "on_failure"
+
+
+def save_screenshot(page, cfg=None, on_success=False):
+    """按 save_screenshot 配置保存截图：always 总是保存 / on_failure 仅非成功时保存 / never 不保存。"""
+    policy = _screenshot_policy(cfg)
+    if policy == "never" or (policy == "on_failure" and on_success):
+        return "（未保存截图）"
     try:
         page.screenshot(path=str(SHOT_PATH), full_page=True)
         return str(SHOT_PATH)
@@ -295,7 +315,7 @@ def _mask(value, keep=1):
 
 
 def _mask_location(text):
-    """定位地址只保留到区县级别（如 山东省/青岛市/黄岛区/***），不把详细门牌写进日志。"""
+    """定位地址只保留到区县级别（如 示例省/示例市/示例区/***），不把详细门牌写进日志。"""
     t = " ".join(str(text or "").split())
     if not t:
         return t
@@ -342,7 +362,9 @@ def fill_simple(page, title, value, mask=True):
     page.wait_for_timeout(300)
     actual = ta.input_value()
     if actual.strip() != value.strip():
-        raise RuntimeError("“%s”填写后校验不一致：期望 %r，实际 %r（可能超出字数限制）" % (title, value, actual))
+        shown_v = _mask(value) if mask else value
+        shown_a = _mask(actual) if mask else actual
+        raise RuntimeError("“%s”填写后校验不一致：期望 %r，实际 %r（可能超出字数限制）" % (title, shown_v, shown_a))
     dismiss_history_dropdown(page)
     log("已填写 %s：%s" % (title, _mask(value) if mask else value))
 
@@ -476,10 +498,15 @@ def maybe_after_success(cfg, args):
     if not args.scheduled:
         log("手动运行不执行自动%s（只有定时任务运行时才执行）。" % name)
         return
+    try:
+        idle_limit = max(0, int(cfg.get("idle_skip_hibernate_seconds", 90)))
+    except (TypeError, ValueError):
+        idle_limit = 90
     if action == "hibernate":
         idle = user_idle_seconds()
-        if idle is not None and idle < 90:
-            log("检测到你正在使用电脑（%.0f 秒前有键鼠操作），本次已提交成功，不执行自动休眠。" % idle)
+        if idle is not None and idle < idle_limit:
+            log("检测到你正在使用电脑（%.0f 秒前有键鼠操作，阈值 %d 秒），本次已提交成功，不执行自动休眠。"
+                % (idle, idle_limit))
             return
     try:
         if action == "hibernate":
@@ -487,15 +514,32 @@ def maybe_after_success(cfg, args):
             time.sleep(3)
             subprocess.Popen(["shutdown", "/h"])
         else:
-            log("提交成功，30 秒后自动关机；如需取消请在命令行运行 shutdown /a。")
-            subprocess.Popen(["shutdown", "/s", "/t", "30", "/c", "收集表已自动填写，30 秒后关机。取消请运行 shutdown /a"])
+            try:
+                delay_s = max(0, min(3600, int(cfg.get("shutdown_delay_seconds", 30))))
+            except (TypeError, ValueError):
+                delay_s = 30
+            log("提交成功，%d 秒后自动关机；如需取消请在命令行运行 shutdown /a。" % delay_s)
+            subprocess.Popen(["shutdown", "/s", "/t", str(delay_s), "/c",
+                              "收集表已自动填写，%d 秒后关机。取消请运行 shutdown /a" % delay_s])
     except Exception as e:
         log("调用自动%s失败：%r" % (name, e))
 
 
+def page_shows_submitted(body_text):
+    """页面是否处于“已提交/已填写过”的结果状态（提交前用它判断避免重复提交）。
+
+    不再单独用宽泛的“已提交”二字，而要求明确的“已填写过该收集表”等表述，
+    或“已提交”与“生成凭证/查看详情/复制此表”等结果页特征同时出现。
+    """
+    body = body_text or ""
+    if any(k in body for k in ALREADY_WORDS):
+        return True
+    return "已提交" in body and any(k in body for k in RESULT_HINTS)
+
+
 def body_indicates_success(body_text):
-    """页面文字是否表示已提交成功。"""
-    return any(k in (body_text or "") for k in SUCCESS_WORDS)
+    """提交后页面文字是否表示提交成功。"""
+    return any(k in (body_text or "") for k in SUCCESS_WORDS) or page_shows_submitted(body_text)
 
 
 def verify_already_submitted(ctx, url, wait_seconds=15):
@@ -513,7 +557,7 @@ def verify_already_submitted(ctx, url, wait_seconds=15):
                 body = check_page.locator("body").inner_text()
             except PlaywrightError:
                 body = ""
-            if body_indicates_success(body) or any(k in body for k in ALREADY_WORDS):
+            if body_indicates_success(body) or page_shows_submitted(body):
                 return True
             try:
                 if check_page.locator("div.question-main").count() > 0:
@@ -595,8 +639,9 @@ def submit_form(page):
 
 def cmd_login(cfg):
     url = str(cfg.get("form_url", "")).strip()
-    if not url.startswith("http"):
-        msg = "config.json 里的 form_url 还没填，请先把腾讯文档收集表链接填进去。"
+    url_err = check_form_url(url)
+    if url_err:
+        msg = "config.json 里的 form_url 未填写或不合法：%s" % url_err
         log("失败：" + msg)
         alert("收集表自动填写配置错误", msg, bool(cfg.get("alert_on_failure", True)))
         return 1
@@ -620,20 +665,8 @@ def cmd_login(cfg):
             except Exception as e:
                 log("未能自动点击“登录腾讯文档”按钮（%s），请在浏览器窗口里手动点击登录。" % e)
 
-            # 2. 自动勾选“我已阅读并接受…”，二维码会直接显示出来
-            try:
-                box = page.locator("div.dui-checkbox").first
-                if box.count() > 0 and box.is_visible():
-                    try:
-                        checked = page.locator("input.dui-checkbox-input").first.is_checked()
-                    except Exception:
-                        checked = False
-                    if not checked:
-                        box.click(timeout=4000)
-                        page.wait_for_timeout(800)
-                    log("已自动勾选服务协议，登录二维码应已显示在浏览器窗口中。")
-            except Exception as e:
-                log("自动勾选协议失败（%s），请在窗口里勾选“我已阅读并接受”后扫码。" % e)
+            # 服务协议交由用户本人在登录窗口中阅读并勾选，脚本不代为勾选/同意
+            log("请先在浏览器窗口中自行阅读并勾选服务协议（若二维码被遮挡，勾选后二维码才会显示）。")
 
             log(">>> 请用手机微信扫描弹窗里的二维码（想用 QQ 就先点窗口里的“QQ登录”再扫）；登录成功后窗口会自动关闭，最多等待 5 分钟...")
 
@@ -696,6 +729,8 @@ def cmd_fill(cfg, args):
     headless = bool(cfg.get("headless", False)) and not args.headed
     do_alert = bool(cfg.get("alert_on_failure", True)) and not args.no_alert
     validate_for_fill(cfg)
+    fields_cfg = cfg.get("fields")
+    expected_q = max(1, len(fields_cfg)) if isinstance(fields_cfg, list) and fields_cfg else 4
 
     today = datetime.now().strftime("%Y-%m-%d")
     if not args.dry_run and not args.force and MARKER_PATH.exists():
@@ -731,15 +766,15 @@ def cmd_fill(cfg, args):
                     page.wait_for_timeout(5000)
             if last_err is not None:
                 raise last_err
-            state = page_state(page)
+            state = page_state(page, expected_q)
             for _ in range(8):
                 if state in ("ready", "need_login"):
                     break
                 page.wait_for_timeout(500)
-                state = page_state(page)
+                state = page_state(page, expected_q)
 
             if state != "ready":
-                shot = save_screenshot(page)
+                shot = save_screenshot(page, cfg)
                 msg = "腾讯文档未登录或登录状态已失效。请双击「登录.bat」用微信/QQ 重新扫码登录后再试。"
                 log("失败：" + msg + " 截图：" + shot)
                 alert("收集表自动填写失败", msg + "\n截图：" + shot, do_alert)
@@ -749,7 +784,7 @@ def cmd_fill(cfg, args):
                 body_text = page.locator("body").inner_text()
             except PlaywrightError:
                 body_text = ""
-            if any(k in body_text for k in ALREADY_WORDS):
+            if page_shows_submitted(body_text):
                 log("收集表提示你已经填写过该收集表，今日无需重复填写。")
                 return 0
             if any(k in body_text for k in STOPPED_WORDS):
@@ -762,7 +797,7 @@ def cmd_fill(cfg, args):
             wait_until = time.time() + 150
             while "收集暂未开始" in body_text:
                 if time.time() >= wait_until:
-                    shot = save_screenshot(page)
+                    shot = save_screenshot(page, cfg)
                     msg = "当前不在收集开放时间内（页面显示“收集暂未开始”）。本表每日约 21:30–23:00 开放，定时任务会在 21:31 提交。"
                     log("失败：" + msg + " 截图：" + shot)
                     alert("收集表自动填写失败", msg + "\n截图：" + shot, do_alert)
@@ -770,8 +805,8 @@ def cmd_fill(cfg, args):
                 log("页面显示“收集暂未开始”，10 秒后刷新重试（最多等 2 分半）...")
                 page.wait_for_timeout(10000)
                 open_form(page, url)
-                if page_state(page) != "ready":
-                    shot = save_screenshot(page)
+                if page_state(page, expected_q) != "ready":
+                    shot = save_screenshot(page, cfg)
                     msg = "刷新后腾讯文档登录状态失效，请重新运行「登录.bat」扫码。"
                     log("失败：" + msg + " 截图：" + shot)
                     alert("收集表自动填写失败", msg + "\n截图：" + shot, do_alert)
@@ -794,6 +829,10 @@ def cmd_fill(cfg, args):
 
             # 按配置顺序填写题目：默认兼容旧版固定四题配置，也可用 fields 自定义任意表单
             mask_logs = bool(cfg.get("mask_logs", True))
+            try:
+                loc_timeout = max(5, min(300, int(cfg.get("location_timeout_seconds") or 40)))
+            except (TypeError, ValueError):
+                loc_timeout = 40
             fields = cfg.get("fields")
             if fields:
                 for item in fields:
@@ -804,20 +843,22 @@ def cmd_fill(cfg, args):
                     elif ftype == "radio":
                         choose_radio(page, title, str(item.get("value", "")).strip())
                     elif ftype == "location":
-                        fill_location(page, page.locator("div.question-main", has_text=title).first, mask=mask_logs)
+                        fill_location(page, page.locator("div.question-main", has_text=title).first,
+                                      wait_seconds=loc_timeout, mask=mask_logs)
                     else:
                         raise RuntimeError("不支持的题目类型：%s（%s）" % (ftype, title))
             else:
                 fill_simple(page, "姓名", str(cfg["name"]).strip(), mask=mask_logs)
                 fill_simple(page, "班级", str(cfg["class_name"]).strip(), mask=mask_logs)
                 choose_radio(page, "是否在校", cfg["in_school"])
-                fill_location(page, page.locator("div.question-main", has_text="地理位置").first, mask=mask_logs)
+                fill_location(page, page.locator("div.question-main", has_text="地理位置").first,
+                              wait_seconds=loc_timeout, mask=mask_logs)
 
             summary = masked_summary(cfg) if mask_logs else submission_summary(cfg)
             log("填写内容摘要：%s" % summary)
 
             if args.dry_run:
-                shot = save_screenshot(page)
+                shot = save_screenshot(page, cfg)
                 log("试填完成（未提交），截图：%s" % shot)
                 if not headless and getattr(sys.stdin, "isatty", lambda: False)():
                     try:
@@ -827,7 +868,7 @@ def cmd_fill(cfg, args):
                 return 0
 
             ok, detail = submit_form(page)
-            shot = save_screenshot(page)
+            shot = save_screenshot(page, cfg, on_success=ok)
             if ok:
                 MARKER_PATH.write_text(today, encoding="utf-8")
                 log("收集表填写并提交成功（%s），截图：%s" % (summary, shot))
@@ -854,7 +895,7 @@ def cmd_fill(cfg, args):
         except Exception as e:
             log("发生异常：" + repr(e) + "\n" + traceback.format_exc())
             try:
-                shot = save_screenshot(page)
+                shot = save_screenshot(page, cfg)
             except Exception:
                 shot = "（截图失败）"
             alert("收集表自动填写失败", "%s\n截图：%s" % (e, shot), do_alert)
@@ -904,8 +945,9 @@ def _find_chrome_exe():
 def cmd_inspect(cfg, args):
     """打印当前收集表的题目、题型与选项，便于适配其他表单或排查表单改版。"""
     url = str(cfg.get("form_url", "")).strip()
-    if not url.startswith("http"):
-        log("失败：config.json 里的 form_url 还没填。")
+    url_err = check_form_url(url)
+    if url_err:
+        log("失败：config.json 里的 form_url 未填写或不合法：%s" % url_err)
         return 1
     headless = bool(cfg.get("headless", False)) and not args.headed
     with sync_playwright() as p:
@@ -1025,8 +1067,9 @@ def cmd_doctor(cfg, args):
     item("OK", "今日状态", ("今天（%s）已成功提交过" % today) if marked else "今天（%s）尚未提交" % today)
 
     url = str(cfg.get("form_url", "")).strip()
-    if not url.startswith("http"):
-        item("FAIL", "登录态", "form_url 未填写，无法检查")
+    url_err = check_form_url(url)
+    if url_err:
+        item("FAIL", "登录态", "form_url 不合法：" + url_err)
     else:
         try:
             with sync_playwright() as p:

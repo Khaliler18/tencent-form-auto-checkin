@@ -10,5 +10,9 @@
   "after_success_action": "none",
   "random_delay_seconds": 0,
   "mask_logs": true,
+  "save_screenshot": "on_failure",
+  "location_timeout_seconds": 40,
+  "idle_skip_hibernate_seconds": 90,
+  "shutdown_delay_seconds": 30,
   "fields": null
 }
